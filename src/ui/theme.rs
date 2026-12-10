@@ -662,6 +662,28 @@ pub const SETTINGS_CONTENT_MAX_W: f32 = 740.0;
 pub const SETTINGS_PREVIEW_MIN_WINDOW_W: f32 = 1180.0;
 pub const SETTINGS_SWATCH: f32 = 60.0;
 
+/// Colour picker (logical px): the sample that opens it, the
+/// saturation/value square, the hue bar and the presets.
+pub const PICKER_SAMPLE: f32 = 36.0;
+pub const PICKER_W: f32 = 240.0;
+pub const PICKER_SQUARE_H: f32 = 150.0;
+pub const PICKER_HUE_H: f32 = 14.0;
+pub const PICKER_GAP: f32 = 10.0;
+pub const PICKER_MARKER: f32 = 14.0;
+pub const PICKER_PRESET: f32 = 20.0;
+pub const PICKER_PRESET_GAP: f32 = 6.0;
+pub const PICKER_RADIUS: f32 = 4.0;
+pub const PICKER_PRESETS: [u32; 10] = [
+    0x5865f2, 0x3ba55d, 0xfaa81a, 0xed4245, 0xeb459e, 0x9b59b6, 0x1abc9c, 0x95a5a6, 0xffffff,
+    0x000000,
+];
+
+/// Avatar crop dialog (logical px): the area the picture is dragged in,
+/// the circle of it that is kept and the card's width.
+pub const CROP_STAGE: f32 = 320.0;
+pub const CROP_CIRCLE: f32 = 280.0;
+pub const CROP_CARD_W: f32 = CROP_STAGE + 32.0;
+
 /// Radio buttons of the settings screen.
 pub fn radio(
     p: Palette,

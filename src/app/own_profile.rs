@@ -1,9 +1,13 @@
 //! Settings > Profiles beyond the text fields: avatar, banner, colours and
 //! the per-server profile. Everything is sent only from its own button.
 
+use std::sync::Arc;
+
 use iced::Task;
 use iced::widget::image::Handle;
 
+use super::color::{parse_hex, theme_pair};
+use super::crop::{self, Crop, Opened};
 use super::settings::Category;
 use super::{App, Done, Message, profile};
 use crate::i18n::{tr, trf};
@@ -77,6 +81,64 @@ impl PickedImage {
     }
 }
 
+impl PickedImage {
+    /// The square of the avatar that was chosen in the crop dialog.
+    fn cropped(bytes: &[u8], crop: Crop) -> Result<Self, String> {
+        let out = crop::render(bytes, crop)?;
+        let img =
+            image::imageops::resize(&out.first, 160, 160, image::imageops::FilterType::Triangle);
+        Ok(Self {
+            uri: icon_data_uri(&out.bytes).map_err(str::to_owned)?,
+            width: img.width(),
+            height: img.height(),
+            rgba: img.into_raw(),
+        })
+    }
+}
+
+/// An avatar file read for the crop dialog.
+#[derive(Clone)]
+pub struct CropSource {
+    bytes: Arc<Vec<u8>>,
+    opened: Opened,
+}
+
+impl CropSource {
+    /// The upload limit applies to the file that is chosen.
+    fn read(bytes: Vec<u8>) -> Result<Self, String> {
+        icon_data_uri(&bytes).map_err(str::to_owned)?;
+        let opened = crop::open(&bytes)?;
+        Ok(Self {
+            bytes: Arc::new(bytes),
+            opened,
+        })
+    }
+}
+
+impl std::fmt::Debug for CropSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CropSource")
+    }
+}
+
+/// The open crop dialog.
+pub struct CropDialog {
+    bytes: Arc<Vec<u8>>,
+    /// The whole picture.
+    pub picture: Handle,
+    pub crop: Crop,
+    /// The square is being cut out.
+    pub busy: bool,
+    /// Tells this dialog's result from that of an earlier one.
+    id: u64,
+}
+
+impl std::fmt::Debug for CropDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CropDialog")
+    }
+}
+
 /// A picture chosen but not uploaded yet.
 #[derive(Clone)]
 pub struct PendingImage {
@@ -90,8 +152,18 @@ impl std::fmt::Debug for PendingImage {
     }
 }
 
+/// A colour of the main profile with its own field and picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSlot {
+    Accent,
+    ThemePrimary,
+    ThemeAccent,
+}
+
 #[derive(Debug, Default)]
 pub struct OwnProfileState {
+    /// The colour whose picker is open.
+    pub picker: Option<ColorSlot>,
     /// A change is on its way.
     pub busy: bool,
     pub accent: String,
@@ -100,6 +172,9 @@ pub struct OwnProfileState {
     pub server: Option<ServerForm>,
     pub new_avatar: Option<PendingImage>,
     pub new_banner: Option<PendingImage>,
+    /// The new avatar being cropped.
+    pub crop: Option<CropDialog>,
+    crops: u64,
     /// The preview shows the per-server profile: it was edited last.
     pub show_server: bool,
 }
@@ -125,22 +200,24 @@ impl OwnProfileState {
     }
 }
 
-/// `#RRGGBB` (the `#` is optional).
-pub fn parse_hex(s: &str) -> Option<u32> {
-    let s = s.trim().trim_start_matches('#');
-    (s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| u32::from_str_radix(s, 16).ok())
-        .flatten()
-}
-
 #[derive(Debug, Clone)]
 pub enum OwnProfileUi {
     PickImage(ProfileImage),
     SaveImage(ProfileImage),
+    /// Moves the picture by fractions of the crop's side.
+    CropPan(f32, f32),
+    CropZoom(f32),
+    /// Zooms by wheel notches.
+    CropWheel(f32),
+    CropReset,
+    CropApply,
+    CropCancel,
     DiscardImage(ProfileImage),
     /// Which profile the preview shows: the server one or the main one.
     Preview(bool),
     RemoveImage(ProfileImage),
+    /// Opens the picker of a colour, or closes it if it is open.
+    Picker(ColorSlot),
     Accent(String),
     SaveAccent,
     RemoveAccent,
@@ -159,6 +236,9 @@ pub enum OwnProfileUi {
 pub enum OwnProfileDone {
     /// `None`: the file dialog was cancelled.
     Picked(ProfileImage, Option<Result<PickedImage, String>>),
+    /// An avatar file to crop; `None`: the file dialog was cancelled.
+    CropOpened(Option<Result<CropSource, String>>),
+    Cropped(u64, Result<PickedImage, String>),
     ImageSet(ProfileImage, Result<Option<String>, String>),
     ColorsSet(ColorChange, Result<(), String>),
     ServerLoaded(GuildId, Result<ServerProfile, String>),
@@ -201,6 +281,7 @@ impl App {
         let shown = match &u {
             U::PickImage(_)
             | U::RemoveImage(_)
+            | U::Picker(_)
             | U::Accent(_)
             | U::ThemePrimary(_)
             | U::ThemeAccent(_) => self.show_preview(false),
@@ -221,11 +302,24 @@ impl App {
                 Task::none()
             }
             U::Preview(server) => self.show_preview(server),
+            U::CropPan(dx, dy) => self.edit_crop(|c| c.pan(dx, dy)),
+            U::CropZoom(z) => self.edit_crop(|c| c.set_zoom(z)),
+            U::CropWheel(n) => self.edit_crop(|c| c.set_zoom(c.zoom() * 1.1f32.powf(n))),
+            U::CropReset => self.edit_crop(Crop::reset),
+            U::CropApply => self.apply_crop(),
+            U::CropCancel => {
+                state.crop = None;
+                Task::none()
+            }
             U::RemoveImage(which) => {
                 if !state.busy {
                     *state.pending_mut(which) = None;
                 }
                 self.send_profile_image(which, None)
+            }
+            U::Picker(slot) => {
+                state.picker = (state.picker != Some(slot)).then_some(slot);
+                Task::none()
             }
             U::Accent(s) => {
                 state.accent = s.chars().take(7).collect();
@@ -244,13 +338,10 @@ impl App {
                 None => self.bad_color(),
             },
             U::RemoveAccent => self.send_accent(None),
-            U::SaveTheme => {
-                let a = parse_hex(&state.theme_primary);
-                match a.zip(parse_hex(&state.theme_accent)) {
-                    Some(c) => self.send_theme(Some(c)),
-                    None => self.bad_color(),
-                }
-            }
+            U::SaveTheme => match self.theme_to_save() {
+                Some(c) => self.send_theme(Some(c)),
+                None => self.bad_color(),
+            },
             U::RemoveTheme => self.send_theme(None),
             U::Server(choice) => self.open_server_profile(choice),
             U::ServerNick(s) => {
@@ -276,6 +367,33 @@ impl App {
         Task::batch([shown, task])
     }
 
+    /// Your saved accent and theme colours.
+    pub fn saved_colors(&self) -> (Option<u32>, Option<(u32, u32)>) {
+        let Some(me) = self.chat.me.as_ref() else {
+            return (None, None);
+        };
+        let profile = self.profiles.get((me.id, None));
+        (
+            profile.and_then(|p| p.accent_color).or(me.accent_color),
+            profile.and_then(|p| p.theme_colors),
+        )
+    }
+
+    /// `None`: neither field was filled, or one is not a colour.
+    fn theme_to_save(&self) -> Option<(u32, u32)> {
+        let read = |s: &str| {
+            if s.trim().is_empty() {
+                Some(None)
+            } else {
+                parse_hex(s).map(Some)
+            }
+        };
+        let first = read(&self.own_profile.theme_primary)?;
+        let second = read(&self.own_profile.theme_accent)?;
+        first.or(second)?;
+        theme_pair(first, second, self.saved_colors().1)
+    }
+
     fn bad_color(&mut self) -> Task<Message> {
         self.toast = Some(tr("Write the colour as #RRGGBB.").to_owned());
         Task::none()
@@ -293,12 +411,49 @@ impl App {
                 )
                 .pick_file()
                 .await?;
-            let bytes = file.read().await;
-            // Decoding a large picture would stall the interface.
-            let read = tokio::task::spawn_blocking(move || PickedImage::read(which, &bytes));
-            Some(read.await.unwrap_or_else(|e| Err(e.to_string())))
+            Some(file.read().await)
         };
-        Task::perform(pick, move |r| done(OwnProfileDone::Picked(which, r)))
+        // Decoding a large picture would stall the interface.
+        match which {
+            ProfileImage::Avatar => Task::perform(
+                async move {
+                    let bytes = pick.await?;
+                    let read = tokio::task::spawn_blocking(move || CropSource::read(bytes));
+                    Some(read.await.unwrap_or_else(|e| Err(e.to_string())))
+                },
+                |r| done(OwnProfileDone::CropOpened(r)),
+            ),
+            ProfileImage::Banner => Task::perform(
+                async move {
+                    let bytes = pick.await?;
+                    let read =
+                        tokio::task::spawn_blocking(move || PickedImage::read(which, &bytes));
+                    Some(read.await.unwrap_or_else(|e| Err(e.to_string())))
+                },
+                move |r| done(OwnProfileDone::Picked(which, r)),
+            ),
+        }
+    }
+
+    fn edit_crop(&mut self, edit: impl FnOnce(&mut Crop)) -> Task<Message> {
+        if let Some(d) = self.own_profile.crop.as_mut().filter(|d| !d.busy) {
+            edit(&mut d.crop);
+        }
+        Task::none()
+    }
+
+    fn apply_crop(&mut self) -> Task<Message> {
+        let Some(d) = self.own_profile.crop.as_mut().filter(|d| !d.busy) else {
+            return Task::none();
+        };
+        d.busy = true;
+        let (id, bytes, crop) = (d.id, d.bytes.clone(), d.crop);
+        let cut = async move {
+            tokio::task::spawn_blocking(move || PickedImage::cropped(&bytes, crop))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        };
+        Task::perform(cut, move |r| done(OwnProfileDone::Cropped(id, r)))
     }
 
     fn send_profile_image(&mut self, which: ProfileImage, uri: Option<String>) -> Task<Message> {
@@ -424,10 +579,11 @@ impl App {
         match d {
             OwnProfileDone::Picked(_, None) => {}
             OwnProfileDone::Picked(_, Some(Err(e))) => self.toast = Some(e),
-            OwnProfileDone::Picked(which, Some(Ok(i))) => {
-                let handle = Handle::from_rgba(i.width, i.height, i.rgba);
-                *self.own_profile.pending_mut(which) = Some(PendingImage { uri: i.uri, handle });
-            }
+            OwnProfileDone::Picked(which, Some(Ok(i))) => self.set_pending(which, i),
+            OwnProfileDone::CropOpened(None) => {}
+            OwnProfileDone::CropOpened(Some(Err(e))) => self.toast = Some(e),
+            OwnProfileDone::CropOpened(Some(Ok(source))) => self.open_crop(source),
+            OwnProfileDone::Cropped(id, r) => self.finish_crop(id, r),
             OwnProfileDone::ImageSet(which, r) => {
                 self.own_profile.busy = false;
                 match r {
@@ -504,6 +660,42 @@ impl App {
         Task::none()
     }
 
+    fn open_crop(&mut self, source: CropSource) {
+        // Settings may have been closed while the file was read.
+        if self.own_preview_key().is_none() {
+            return;
+        }
+        let CropSource { bytes, opened } = source;
+        let (w, h) = opened.shown.dimensions();
+        let state = &mut self.own_profile;
+        state.crops += 1;
+        state.crop = Some(CropDialog {
+            bytes,
+            picture: Handle::from_rgba(w, h, opened.shown.into_raw()),
+            crop: Crop::new(opened.width, opened.height),
+            busy: false,
+            id: state.crops,
+        });
+    }
+
+    fn finish_crop(&mut self, id: u64, r: Result<PickedImage, String>) {
+        // Not if that dialog was cancelled meanwhile.
+        if self.own_profile.crop.as_ref().is_none_or(|d| d.id != id) {
+            return;
+        }
+        self.own_profile.crop = None;
+        match r {
+            Ok(i) => self.set_pending(ProfileImage::Avatar, i),
+            Err(e) => self.toast = Some(e),
+        }
+    }
+
+    /// Shows a chosen picture in the preview; it is uploaded on Save.
+    fn set_pending(&mut self, which: ProfileImage, i: PickedImage) {
+        let handle = Handle::from_rgba(i.width, i.height, i.rgba);
+        *self.own_profile.pending_mut(which) = Some(PendingImage { uri: i.uri, handle });
+    }
+
     /// Shows saved colours at once; a removed one also empties its field,
     /// which would otherwise keep showing in the preview.
     fn apply_colors(&mut self, change: ColorChange) {
@@ -544,15 +736,6 @@ mod tests {
     use crate::app::Ui;
     use crate::app::settings::SettingsUi;
 
-    #[test]
-    fn colors_are_six_hex_digits() {
-        assert_eq!(parse_hex("#5865F2"), Some(0x5865F2));
-        assert_eq!(parse_hex(" 000000 "), Some(0));
-        assert_eq!(parse_hex("#fff"), None);
-        assert_eq!(parse_hex("+12345"), None);
-        assert_eq!(parse_hex("zzzzzz"), None);
-    }
-
     fn settings_on_profiles() -> App {
         let mut a = App::boot(crate::config::Config::for_tests()).0;
         let _ = a.update(Message::Ui(Ui::OpenSettings));
@@ -588,6 +771,26 @@ mod tests {
     }
 
     #[test]
+    fn picked_colors_wait_for_apply() {
+        let mut a = settings_on_profiles();
+        edit(&mut a, OwnProfileUi::Picker(ColorSlot::Accent));
+        assert_eq!(a.own_profile.picker, Some(ColorSlot::Accent));
+        edit(&mut a, OwnProfileUi::Accent("#112233".into()));
+        let _ = crate::ui::view(&a);
+        assert!(!a.own_profile.busy);
+        assert_ne!(a.saved_colors().0, Some(0x112233));
+        edit(&mut a, OwnProfileUi::Picker(ColorSlot::Accent));
+        assert_eq!(a.own_profile.picker, None);
+
+        assert_eq!(a.theme_to_save(), None);
+        edit(&mut a, OwnProfileUi::ThemePrimary("#445566".into()));
+        let pair = a.theme_to_save().unwrap();
+        assert_eq!(pair.0, 0x445566);
+        edit(&mut a, OwnProfileUi::ThemeAccent("#77".into()));
+        assert_eq!(a.theme_to_save(), None);
+    }
+
+    #[test]
     fn a_chosen_picture_waits_for_save() {
         let mut a = settings_on_profiles();
         let mut png = std::io::Cursor::new(Vec::new());
@@ -603,5 +806,36 @@ mod tests {
         let _ = crate::ui::view(&a);
         edit(&mut a, OwnProfileUi::DiscardImage(which));
         assert!(a.own_profile.pending(which).is_none());
+    }
+
+    #[test]
+    fn an_avatar_is_cropped_before_it_waits_for_save() {
+        let mut a = settings_on_profiles();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(800, 400)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let source = CropSource::read(png.clone()).unwrap();
+        let _ = a.on_own_profile_done(OwnProfileDone::CropOpened(Some(Ok(source.clone()))));
+        let _ = crate::ui::view(&a);
+        edit(&mut a, OwnProfileUi::CropZoom(2.0));
+        edit(&mut a, OwnProfileUi::CropPan(-9.0, 0.0));
+        let crop = a.own_profile.crop.as_ref().unwrap().crop;
+        assert_eq!(crop.rect(), (600, 100, 200));
+        let _ = a.update(Message::Ui(Ui::Escape));
+        assert!(a.own_profile.crop.is_none() && a.settings_open);
+
+        let _ = a.on_own_profile_done(OwnProfileDone::CropOpened(Some(Ok(source))));
+        edit(&mut a, OwnProfileUi::CropApply);
+        let id = a.own_profile.crop.as_ref().unwrap().id;
+        let picked = PickedImage::cropped(&png, crop).unwrap();
+        // The result of the cancelled dialog is ignored.
+        let stale = OwnProfileDone::Cropped(id - 1, Ok(picked.clone()));
+        let _ = a.on_own_profile_done(stale);
+        assert!(a.own_profile.crop.is_some() && a.own_profile.new_avatar.is_none());
+        let _ = a.on_own_profile_done(OwnProfileDone::Cropped(id, Ok(picked)));
+        assert!(a.own_profile.crop.is_none() && a.own_profile.new_avatar.is_some());
+        assert!(!a.own_profile.busy);
     }
 }
