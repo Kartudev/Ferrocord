@@ -393,8 +393,11 @@ fn messages<'a>(app: &'a App, c: &'a Channel) -> El<'a> {
         }
     }
     col = col.push(Space::new().height(24));
-    // `direction` resets the anchor, so it must come first.
-    super::smooth_scroll::smooth(
+    // `direction` resets the anchor, so it must come first. The scrollable
+    // shrinks to its content (up to the free height) under a filler, so a
+    // channel with few messages sits at the bottom, just above the composer,
+    // like the official client.
+    let list = super::smooth_scroll::smooth(
         scrollable(col)
             .id(jump::list_id())
             .direction(scrollable::Direction::Vertical(
@@ -406,9 +409,11 @@ fn messages<'a>(app: &'a App, c: &'a Channel) -> El<'a> {
             .anchor_bottom()
             .on_scroll(|vp| Message::Ui(Ui::Scrolled(vp)))
             .style(theme::thin_scrollbar(p, true))
-            .height(Length::Fill),
-    )
-    .into()
+            .height(Length::Shrink),
+    );
+    column![Space::new().height(Length::Fill), list]
+        .height(Length::Fill)
+        .into()
 }
 
 /// The line that stands for a run of messages from ignored users.
@@ -450,15 +455,11 @@ fn message<'a>(
     } else if let Some(s) = app.selecting(m.id) {
         body = body.push(select_box(app, s));
     } else if !m.content.is_empty() && (!m.content_is_gif_link() || !app.show_embeds()) {
-        let content = markdown::render(app, m.id, &m.content, base, app.chat_font());
-        if m.edited {
-            body = body.push(column![
-                content,
-                text(tr("(edited)")).size(10).color(p.text_muted)
-            ]);
+        body = body.push(if m.edited {
+            markdown::render_marked(app, m.id, &m.content, base, app.chat_font(), tr("(edited)"))
         } else {
-            body = body.push(content);
-        }
+            markdown::render(app, m.id, &m.content, base, app.chat_font())
+        });
     }
     if let Some(f) = forwarded {
         body = body.push(f);

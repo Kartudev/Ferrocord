@@ -1,6 +1,6 @@
 //! Right-hand member list: role groups, presence dots.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Alignment, Color, Length, Padding};
 
@@ -67,7 +67,7 @@ pub fn view(app: &App) -> El<'_> {
     }
     let below = ROWS.total(&headers, list.len()) - ROWS.offset(&headers, window.end);
     col = col.push(Space::new().height(below.max(0.0) + BOTTOM_PAD));
-    if list.is_empty() {
+    if list.is_empty() && !list.is_synced() {
         col = col.push(
             container(
                 text(tr("Loading members\u{2026}"))
@@ -224,11 +224,14 @@ pub fn dm_view<'a>(app: &'a App, c: &Channel) -> El<'a> {
         _ => {
             let mut col = column![
                 container(
-                    text(format!("MEMBERS \u{2014} {}", people.len()))
-                        .size(12)
-                        .font(INTER_SEMIBOLD)
-                        .color(p.text_muted)
-                        .wrapping(text::Wrapping::None),
+                    text(
+                        trf(tr("Members \u{2014} {count}"), &[("count", &people.len())])
+                            .to_uppercase(),
+                    )
+                    .size(12)
+                    .font(INTER_SEMIBOLD)
+                    .color(p.text_muted)
+                    .wrapping(text::Wrapping::None),
                 )
                 .padding(Padding::from([0, 8]).top(4).bottom(4))
             ]
